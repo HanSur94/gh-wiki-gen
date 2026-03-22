@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+EXTENSION_DIR="$(cd "$(dirname "$0")" && pwd)"
+TEMPLATES_DIR="${EXTENSION_DIR}/templates"
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+get_repo() {
+  gh repo view --json nameWithOwner -q '.nameWithOwner' 2>/dev/null \
+    || { echo "Error: not inside a GitHub repository and --repo not specified." >&2; exit 1; }
+}
+
+parse_repo_flag() {
+  local repo_arg=""
+  local args=("$@")
+  for ((i = 0; i < ${#args[@]}; i++)); do
+    if [[ "${args[$i]}" == "--repo" ]] && (( i + 1 < ${#args[@]} )); then
+      repo_arg="${args[$((i + 1))]}"
+      break
+    fi
+  done
+  echo "$repo_arg"
+}
+
+# ── cmd_init ─────────────────────────────────────────────────────────────────
+
+cmd_init() {
+  local repo_arg=""
+  local model=""
+  local push_strategy=""
+  local auto_merge=""
+  local create_config="false"
+
+  # Parse all flags before shifting
+  repo_arg="$(parse_repo_flag "$@")"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo)       shift 2 ;;
+      --model)      model="$2"; shift 2 ;;
+      --push-strategy) push_strategy="$2"; shift 2 ;;
+      --auto-merge) auto_merge="$2"; shift 2 ;;
+      --config)     create_config="true"; shift ;;
+      *)            shift ;;
+    esac
+  done
+
+  local repo="${repo_arg:-$(get_repo)}"
+
+  echo "Initializing wiki-gen for ${repo}..."
+
+  # Detect default branch
+  local default_branch
+  default_branch="$(gh api "repos/${repo}" --jq '.default_branch' 2>/dev/null || echo "main")"
+  echo "  Default branch: ${default_branch}"
+
+  # Build NEEDS_CI replacement
+  local needs_ci=""
+  if [[ -n "$push_strategy" && "$push_strategy" == "after-ci" ]]; then
+    needs_ci="needs: [build]"
+  fi
+
+  # Build EXTRA_INPUTS replacement
+  local extra_inputs=""
+  if [[ -n "$model" ]]; then
+    extra_inputs="${extra_inputs}model: ${model}"
+  fi
+  if [[ -n "$auto_merge" ]]; then
+    if [[ -n "$extra_inputs" ]]; then
+      extra_inputs="${extra_inputs}
+          "
+    fi
+    extra_inputs="${extra_inputs}auto_merge: ${auto_merge}"
+  fi
+
+  # Read template and substitute placeholders
+  local template
+  template="$(cat "${TEMPLATES_DIR}/docs.yml")"
+
+  local workflow
+  workflow="${template//\{\{DEFAULT_BRANCH\}\}/${default_branch}}"
+
+  # Handle NEEDS_CI — remove the whole line if empty
+  if [[ -n "$needs_ci" ]]; then
+    workflow="${workflow//\{\{NEEDS_CI\}\}/${needs_ci}}"
+  else
+    # Remove the line containing {{NEEDS_CI}} entirely
+    workflow="$(echo "$workflow" | grep -v '{{NEEDS_CI}}')"
+  fi
+
+  # Handle EXTRA_INPUTS — remove the whole line if empty
+  if [[ -n "$extra_inputs" ]]; then
+    workflow="${workflow//\{\{EXTRA_INPUTS\}\}/${extra_inputs}}"
+  else
+    workflow="$(echo "$workflow" | grep -v '{{EXTRA_INPUTS}}')"
+  fi
+
+  # Write workflow file
+  mkdir -p .github/workflows
+  echo "$workflow" > .github/workflows/docs.yml
+  echo "  Created .github/workflows/docs.yml"
+
+  # Prompt for secrets
+  echo ""
+  read -r -p "Set ANTHROPIC_API_KEY secret now? (y/N) " set_api_key
+  if [[ "$set_api_key" =~ ^[Yy]$ ]]; then
+    echo "Paste your Anthropic API key (input hidden):"
+    read -r -s api_key
+    echo "$api_key" | gh secret set ANTHROPIC_API_KEY --repo="$repo"
+    echo "  ANTHROPIC_API_KEY secret set."
+  else
+    echo "  Skipped. Set it later: gh secret set ANTHROPIC_API_KEY --repo=${repo}"
+  fi
+
+  echo ""
+  read -r -p "Set WIKI_PAT secret now? (y/N) " set_wiki_pat
+  if [[ "$set_wiki_pat" =~ ^[Yy]$ ]]; then
+    echo "Paste your Wiki PAT (input hidden):"
+    read -r -s wiki_pat
+    echo "$wiki_pat" | gh secret set WIKI_PAT --repo="$repo"
+    echo "  WIKI_PAT secret set."
+  else
+    echo "  Skipped. Set it later: gh secret set WIKI_PAT --repo=${repo}"
+  fi
+
+  # Optionally create docs-config.yml
+  if [[ "$create_config" == "true" ]]; then
+    mkdir -p .github
+    cp "${TEMPLATES_DIR}/docs-config.yml" .github/docs-config.yml
+    echo ""
+    echo "  Created .github/docs-config.yml (starter config)"
+  fi
+
+  # Summary
+  echo ""
+  echo "── Summary ──────────────────────────────────────────────"
+  echo "  Repository:    ${repo}"
+  echo "  Branch:        ${default_branch}"
+  echo "  Workflow:      .github/workflows/docs.yml"
+  [[ "$create_config" == "true" ]] && echo "  Config:        .github/docs-config.yml"
+  [[ -n "$model" ]] && echo "  Model:         ${model}"
+  [[ -n "$push_strategy" ]] && echo "  Push strategy: ${push_strategy}"
+  echo ""
+  echo "Next steps:"
+  echo "  1. Commit and push the workflow file"
+  echo "  2. Run: gh wiki-gen run --repo ${repo}"
+  echo "  3. Check: gh wiki-gen status --repo ${repo}"
+  echo "────────────────────────────────────────────────────────"
+}
+
+# ── cmd_status ───────────────────────────────────────────────────────────────
+
+cmd_status() {
+  local repo_arg=""
+  repo_arg="$(parse_repo_flag "$@")"
+  local repo="${repo_arg:-$(get_repo)}"
+
+  echo "Recent docs workflow runs for ${repo}:"
+  echo ""
+  gh run list --workflow=docs.yml --limit=3 --repo="$repo"
+}
+
+# ── cmd_run ──────────────────────────────────────────────────────────────────
+
+cmd_run() {
+  local repo_arg=""
+  repo_arg="$(parse_repo_flag "$@")"
+  local repo="${repo_arg:-$(get_repo)}"
+
+  echo "Triggering docs workflow for ${repo}..."
+  gh workflow run docs.yml --repo="$repo"
+  echo "Workflow dispatched. Check status with: gh wiki-gen status --repo ${repo}"
+}
+
+# ── cmd_dry_run ──────────────────────────────────────────────────────────────
+
+cmd_dry_run() {
+  local repo_arg=""
+  repo_arg="$(parse_repo_flag "$@")"
+  local repo="${repo_arg:-$(get_repo)}"
+
+  echo "Triggering docs workflow (dry run) for ${repo}..."
+  gh workflow run docs.yml -f dry_run=true --repo="$repo"
+  echo "Dry-run workflow dispatched. Check status with: gh wiki-gen status --repo ${repo}"
+}
+
+# ── cmd_help ─────────────────────────────────────────────────────────────────
+
+cmd_help() {
+  cat <<'USAGE'
+gh wiki-gen — Bootstrap and manage wiki-gen-action for a GitHub repository.
+
+USAGE
+  gh wiki-gen <command> [flags]
+
+COMMANDS
+  init       Set up the docs workflow and secrets for a repository
+  status     Show recent docs workflow runs
+  run        Trigger the docs workflow
+  dry-run    Trigger the docs workflow in dry-run mode (no wiki push)
+  help       Show this help message
+
+FLAGS (all commands)
+  --repo <owner/repo>   Target repository (default: current repo)
+
+FLAGS (init)
+  --model <model>             AI model to use (e.g. claude-sonnet-4-20250514)
+  --push-strategy <strategy>  When to run docs (e.g. "after-ci")
+  --auto-merge <bool>         Enable auto-merge for wiki PRs
+  --config                    Also create a starter .github/docs-config.yml
+
+EXAMPLES
+  # Initialize in the current repo
+  gh wiki-gen init
+
+  # Initialize with a specific model and starter config
+  gh wiki-gen init --model claude-sonnet-4-20250514 --config
+
+  # Initialize for a different repo
+  gh wiki-gen init --repo myorg/myrepo
+
+  # Check recent workflow runs
+  gh wiki-gen status
+
+  # Trigger a dry run
+  gh wiki-gen dry-run --repo myorg/myrepo
+USAGE
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    cmd_help
+    exit 0
+  fi
+
+  local command="$1"
+  shift
+
+  case "$command" in
+    init)     cmd_init "$@" ;;
+    status)   cmd_status "$@" ;;
+    run)      cmd_run "$@" ;;
+    dry-run)  cmd_dry_run "$@" ;;
+    help)     cmd_help ;;
+    *)
+      echo "Unknown command: ${command}" >&2
+      echo "Run 'gh wiki-gen help' for usage." >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

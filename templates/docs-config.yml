@@ -1,0 +1,37 @@
+# docs-config.yml — wiki-gen-action configuration
+# Place this file at .github/docs-config.yml in your repository.
+# All options below are optional; uncomment and edit as needed.
+
+# AI model to use for documentation generation.
+# Supported: claude-sonnet-4-20250514, claude-opus-4-20250514, etc.
+# model: claude-sonnet-4-20250514
+
+# Maximum number of characters to send per source file.
+# Larger values provide more context but cost more tokens.
+# max_chars_per_file: 10000
+
+# Whether to include Mermaid diagrams in generated documentation.
+# include_mermaid: true
+
+# Directories to scan for source files (space-separated or YAML list).
+# Defaults to the repository root.
+# source_dirs: |
+#   src
+#   lib
+
+# Glob patterns to exclude from scanning (space-separated or YAML list).
+# exclude: |
+#   **/*.test.js
+#   vendor/**
+#   node_modules/**
+
+# Wiki pages to generate. Each entry maps a page name to its description.
+# pages:
+#   Home: "Project overview and quick-start guide"
+#   Architecture: "System architecture and design decisions"
+#   API-Reference: "Public API documentation"
+
+# Additional wiki pages beyond the standard set.
+# extra_pages:
+#   Contributing: "Contribution guidelines and development setup"
+#   Changelog: "Version history and release notes"
